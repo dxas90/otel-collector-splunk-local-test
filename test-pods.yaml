@@ -1,0 +1,201 @@
+---
+# Test namespace matching dummy pattern
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dummy-test
+---
+# Sample deployment generating logs
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-generator
+  namespace: dummy-test
+  labels:
+    app: log-generator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: log-generator
+  template:
+    metadata:
+      labels:
+        app: log-generator
+        app.kubernetes.io/component: test-service
+        app.kubernetes.io/instance: test
+    spec:
+      containers:
+      - name: log-generator
+        image: busybox:latest
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+        command:
+        - /bin/sh
+        - -c
+        - |
+          echo "Starting log generator..."
+          i=0
+          while true; do
+            i=$((i+1))
+            echo "{\"level\":\"info\",\"msg\":\"Processing request $i\",\"timestamp\":\"$(date -Iseconds)\",\"service\":\"dummy-test\"}"
+            echo "{\"level\":\"debug\",\"msg\":\"Debug message $i\",\"timestamp\":\"$(date -Iseconds)\"}"
+
+            if [ $((i % 10)) -eq 0 ]; then
+              echo "{\"level\":\"warn\",\"msg\":\"Warning: approaching threshold\",\"timestamp\":\"$(date -Iseconds)\",\"value\":$i}"
+            fi
+
+            if [ $((i % 30)) -eq 0 ]; then
+              echo "{\"level\":\"error\",\"msg\":\"Simulated error condition\",\"timestamp\":\"$(date -Iseconds)\",\"error\":\"connection timeout\"}"
+            fi
+
+            sleep 5
+          done
+---
+# Another test deployment with different logs
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dummy-operator-mock
+  namespace: dummy-test
+  labels:
+    app: dummy-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dummy-operator
+  template:
+    metadata:
+      labels:
+        app: dummy-operator
+    spec:
+      containers:
+      - name: operator
+        image: busybox:latest
+        resources:
+          requests:
+            memory: "32Mi"
+            cpu: "25m"
+          limits:
+            memory: "64Mi"
+            cpu: "50m"
+        command:
+        - /bin/sh
+        - -c
+        - |
+          echo "Starting dummy operator mock..."
+          while true; do
+            echo "Reconciling resource: test-resource-$(date +%s)"
+            echo "Health check passed"
+            echo "Metrics updated: workqueue_depth=5, reconcile_total=100"
+            sleep 10
+          done
+---
+# Metrics test pod - exposes Prometheus metrics
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metrics-generator
+  namespace: dummy-test
+  labels:
+    app: metrics-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: metrics-generator
+  template:
+    metadata:
+      labels:
+        app: metrics-generator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+      - name: metrics-exporter
+        image: busybox:latest
+        resources:
+          requests:
+            memory: "32Mi"
+            cpu: "50m"
+          limits:
+            memory: "64Mi"
+            cpu: "100m"
+        command:
+        - /bin/sh
+        - -c
+        - |
+          echo "Starting metrics generator..."
+
+          # Function to generate random number in range
+          random() {
+            awk -v min=$1 -v max=$2 'BEGIN{srand(); print int(min+rand()*(max-min+1))}'
+          }
+
+          # Generate metrics file in background
+          while true; do
+            cat > /tmp/metrics.txt <<'METRICS'
+          # HELP dummy_requests_total Total number of requests processed
+          # TYPE dummy_requests_total counter
+          dummy_requests_total{service="dummy-test",status="success"} 5432
+          dummy_requests_total{service="dummy-test",status="error"} 12
+
+          # HELP dummy_response_time_seconds Response time in seconds
+          # TYPE dummy_response_time_seconds histogram
+          dummy_response_time_seconds_bucket{le="0.1"} 234
+          dummy_response_time_seconds_bucket{le="0.5"} 567
+          dummy_response_time_seconds_bucket{le="1.0"} 891
+          dummy_response_time_seconds_bucket{le="+Inf"} 1234
+          dummy_response_time_seconds_sum 456
+          dummy_response_time_seconds_count 1234
+
+          # HELP dummy_active_connections Current number of active connections
+          # TYPE dummy_active_connections gauge
+          dummy_active_connections{service="dummy-test"} 42
+
+          # HELP dummy_memory_usage_bytes Memory usage in bytes
+          # TYPE dummy_memory_usage_bytes gauge
+          dummy_memory_usage_bytes{service="dummy-test"} 268435456
+
+          # HELP dummy_cpu_usage_ratio CPU usage ratio
+          # TYPE dummy_cpu_usage_ratio gauge
+          dummy_cpu_usage_ratio{service="dummy-test"} 0.65
+          METRICS
+            sleep 10
+          done &
+
+          # Simple HTTP server using nc without -q flag (BusyBox compatible)
+          echo "Metrics endpoint ready on :8080/metrics"
+          while true; do
+            echo -e "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nConnection: close\r\n\r\n$(cat /tmp/metrics.txt 2>/dev/null || echo '# Metrics not ready')" | nc -l -p 8080
+          done
+        ports:
+        - containerPort: 8080
+          name: metrics
+          protocol: TCP
+---
+# Service to expose metrics
+apiVersion: v1
+kind: Service
+metadata:
+  name: metrics-generator
+  namespace: dummy-test
+  labels:
+    app: metrics-generator
+spec:
+  type: ClusterIP
+  ports:
+  - port: 8080
+    targetPort: 8080
+    protocol: TCP
+    name: metrics
+  selector:
+    app: metrics-generator

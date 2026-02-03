@@ -1,0 +1,10 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY mock-splunk-hec.py .
+RUN chmod +x mock-splunk-hec.py
+
+EXPOSE 8088
+
+# Use unbuffered output
+CMD ["python3", "-u", "mock-splunk-hec.py"]

@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  mock-splunk-hec:
+    build:
+      context: .
+      dockerfile: Dockerfile.mock-splunk
+    ports:
+      - "8088:8088"
+    networks:
+      - kind
+    container_name: mock-splunk-hec
+
+networks:
+  kind:
+    external: true
+    name: kind

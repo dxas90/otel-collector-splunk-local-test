@@ -1,0 +1,212 @@
+---
+# Local test values for OTEL Collector
+# Override the Splunk endpoint to point to mock server
+
+cloudProvider: ""
+distribution: ""
+clusterName: "kind-test-cluster"
+
+splunkPlatform:
+  # Point to mock HEC endpoint
+  # Use the Docker host IP or container name
+  endpoint: "http://mock-splunk-hec:8088/services/collector/event"
+  insecureSkipVerify: true
+
+splunkObservability:
+  realm: "eu0"
+  # For local testing, keep metrics enabled but they won't actually send anywhere useful
+  metricsEnabled: true
+  tracesEnabled: false
+  profilingEnabled: false
+
+gateway:
+  enabled: false
+
+tolerations: []
+
+agent:
+  discovery:
+    enabled: true
+    properties:
+      extensions:
+        k8s_observer:
+          config:
+            auth_type: serviceAccount
+  config:
+    processors:
+      memory_limiter:
+        check_interval: 2s
+        limit_mib: 400
+      batch:
+        send_batch_size: 32768
+      resourcedetection:
+        detectors: [gcp, system, env]
+        timeout: 10s
+      resource:
+        attributes:
+          - key: service.name
+            value: otel-collector
+            action: upsert
+      resource/add_environment:
+        attributes:
+          - key: deployment.environment
+            value: local-test
+            action: insert
+      k8sattributes/logs:
+        auth_type: "serviceAccount"
+        passthrough: false
+        extract:
+          metadata:
+            - k8s.namespace.name
+            - k8s.deployment.name
+            - k8s.statefulset.name
+            - k8s.daemonset.name
+            - k8s.cronjob.name
+            - k8s.job.name
+            - k8s.node.name
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.pod.start_time
+          labels:
+            - tag_name: app
+              key: app
+              from: pod
+            - tag_name: component
+              key: app.kubernetes.io/component
+              from: pod
+      filter/exclude_logs:
+        logs:
+          exclude:
+            match_type: regexp
+            bodies:
+              - '.*\/opentelemetry\.proto\.collector\.trace\.v1\.TraceService\/Export.*'
+              - '.*GoogleStackdriverMonitoring-UptimeChecks.*'
+              - '.*healthz.*'
+      transform/logs:
+        log_statements:
+          - context: log
+            statements:
+              - set(attributes["source"], "otel-collector")
+              - set(attributes["sourcetype"], "kube:container:dummy")
+              - set(attributes["index"], "u3300_dummy")
+      k8sattributes:
+        extract:
+          metadata:
+            - k8s.namespace.name
+            - k8s.pod.name
+        passthrough: false
+    exporters:
+      splunk_hec/logs:
+        endpoint: "http://mock-splunk-hec:8088/services/collector/event"
+        token: "test-token-12345"
+        index: "u3300_dummy"
+        source: "otel"
+        sourcetype: "kube:container:dummy"
+        disable_compression: false
+        max_content_length_logs: 2097152
+        tls:
+          insecure_skip_verify: true
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+        sending_queue:
+          enabled: true
+          num_consumers: 2
+          queue_size: 100
+      # Debug exporter to see logs in collector output
+      debug:
+        verbosity: detailed
+    receivers:
+      filelog/dummy:
+        include:
+          - /var/log/pods/dummy*/*/*.log
+        exclude:
+          - /var/log/pods/*/fluent*/*.log
+          - /var/log/pods/*/otel*/*.log
+        include_file_name: false
+        include_file_path: true
+        start_at: beginning
+        operators:
+          - type: router
+            id: get-format
+            routes:
+              - output: parser-docker
+                expr: 'body matches "^\\{"'
+              - output: parser-crio
+                expr: 'body matches "^[^ Z]+ "'
+              - output: parser-containerd
+                expr: 'body matches "^[^ ]+ "'
+          - id: parser-crio
+            type: regex_parser
+            regex: '^(?P<time>[^ Z]+) (?P<stream>stdout|stderr) (?P<logtag>[^ ]*) ?(?P<log>.*)$'
+            timestamp:
+              parse_from: attributes.time
+              layout: '2006-01-02T15:04:05.999999999Z07:00'
+              layout_type: gotime
+          - id: parser-containerd
+            type: regex_parser
+            regex: '^(?P<time>[^ ]+) (?P<stream>stdout|stderr) (?P<logtag>[^ ]*) ?(?P<log>.*)$'
+            timestamp:
+              parse_from: attributes.time
+              layout: '2006-01-02T15:04:05.999999999Z07:00'
+              layout_type: gotime
+          - id: parser-docker
+            type: json_parser
+            timestamp:
+              parse_from: attributes.time
+              layout: '%Y-%m-%dT%H:%M:%S.%LZ'
+          - type: regex_parser
+            parse_from: attributes["log.file.path"]
+            regex: '^/var/log/pods/(?P<namespace>[^_]+)_(?P<pod_name>[^_]+)_(?P<uid>[^/]+)/(?P<container_name>[^/]+)/(?P<restart_count>\d+)\.log$'
+          - type: move
+            from: attributes.namespace
+            to: resource["k8s.namespace.name"]
+          - type: move
+            from: attributes.pod_name
+            to: resource["k8s.pod.name"]
+          - type: move
+            from: attributes.container_name
+            to: resource["k8s.container.name"]
+    service:
+      pipelines:
+        logs/dummy:
+          receivers:
+            - filelog/dummy
+          processors:
+            - memory_limiter
+            - k8sattributes/logs
+            - filter/exclude_logs
+            - transform/logs
+            - batch
+            - resourcedetection
+            - resource
+            - resource/add_environment
+          exporters:
+            - splunk_hec/logs
+            - debug
+  resources:
+    limits:
+      cpu: 200m
+      memory: 512Mi
+
+clusterReceiver:
+  enabled: false
+
+secret:
+  create: true
+  name: splunk-otel-collector
+
+extraAttributes:
+  custom:
+    - name: "team_name"
+      value: dummy-cluster-local
+    - name: "landscape"
+      value: "local-test"
+    - name: "service_category"
+      value: "dummy"
+
+logsEngine: otel
+
+operator:
+  enabled: false
